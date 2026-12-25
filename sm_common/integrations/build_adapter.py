@@ -125,12 +125,13 @@ def build_adapter(cfg: AdapterBuildConfig) -> HmsAdapter:
 
     if vendor == "fhir_r4":
         auth_scheme = creds.get("auth_scheme", "oauth2_client_credentials")
-        auth_cfg = {k: v for k, v in creds.items() if k != "auth_scheme"}
+        auth_cfg = {k: v for k, v in creds.items() if k not in ("auth_scheme", "timezone")}
         return FhirR4Adapter(
             base_url=base_url or creds.get("base_url", ""),
             auth_scheme=auth_scheme,
             auth_cfg=_with_cache(auth_cfg, cfg.token_cache, "system"),
             hash_salt=hash_salt,
+            timezone=(cfg.field_mapping or {}).get("timezone") or creds.get("timezone"),
         )
 
     raise ValueError(f"Unknown HMS vendor: {cfg.vendor!r}")
