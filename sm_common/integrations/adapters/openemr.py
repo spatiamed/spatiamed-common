@@ -26,6 +26,12 @@ from zoneinfo import ZoneInfo
 import httpx
 
 from sm_common.integrations.adapters.fhir_r4 import FhirR4Adapter, _family_matches
+from sm_common.integrations.appointment_types import (
+    AppointmentRequest,
+    BookResult,
+    FreeTimes,
+    LookupResult,
+)
 from sm_common.integrations.auth import build_auth_headers, invalidate_token
 from sm_common.integrations.canonical_types import (
     AppointmentWrite,
@@ -43,6 +49,7 @@ from sm_common.integrations.exceptions import (
     VendorRejected,
     WriteNotSupported,
 )
+from sm_common.integrations.hms_adapter import HmsAdapter
 
 
 def _default_standard_base(fhir_base: str) -> str:
@@ -94,6 +101,32 @@ class OpenEmrAdapter(FhirR4Adapter):
         }
         self._pid_cache: dict[str, str] = {}
         self._aid_cache: dict[str, str] = {}
+
+    # ─── Appointments by free time: not supported ─────────────────────────
+    # The inherited FHIR versions must not run here: OpenEMR's FHIR Appointment
+    # is read-only, we have seen no Slot/Schedule, and its offsets are wrong
+    # (see _appointment_instant). Its create needs a patient id.
+
+    @property
+    def supports_free_times(self) -> bool:
+        return False
+
+    @property
+    def supports_booking(self) -> bool:
+        return False
+
+    async def read_free_times(
+        self, doctor_ref: str, day: date, *, department_ref: str | None = None
+    ) -> FreeTimes:
+        return await HmsAdapter.read_free_times(
+            self, doctor_ref, day, department_ref=department_ref
+        )
+
+    async def book_appointment(self, request: AppointmentRequest) -> BookResult:
+        return await HmsAdapter.book_appointment(self, request)
+
+    async def find_appointment(self, request: AppointmentRequest) -> LookupResult:
+        return await HmsAdapter.find_appointment(self, request)
 
     # ─── Standard API plumbing ────────────────────────────────────────────
 

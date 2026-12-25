@@ -1,6 +1,6 @@
 [project]
 name = "spatiamed-common"
-version = "0.34.0"
+version = "0.35.0"
 description = "Shared utilities for SpatiaMed platform services"
 requires-python = ">=3.12"
 dependencies = [
@@ -85,6 +85,7 @@ ignore_errors = true
 # Modules added or rebuilt with the Bahmni adapter (v0.24.0) are held to strict.
 [[tool.mypy.overrides]]
 module = [
+    "sm_common.integrations.appointment_types",
     "sm_common.integrations.adapters.bahmni",
     "sm_common.integrations.adapters.bahmni_config",
     "sm_common.integrations.adapters.bahmni_http",

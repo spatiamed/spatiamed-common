@@ -1,9 +1,16 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from datetime import date
+from datetime import UTC, date, datetime
 from uuid import UUID
 
+from sm_common.integrations.appointment_types import (
+    AppointmentRequest,
+    BookResult,
+    FreeTimes,
+    LookupResult,
+    NamePhone,
+)
 from sm_common.integrations.canonical_types import (
     AdapterHealth,
     AppointmentWrite,
@@ -132,6 +139,46 @@ class HmsAdapter(ABC):
         event: VisitCheckedIn | VisitConsultationStarted | VisitFinalized,
     ) -> None:
         """Write lifecycle events back to HMS. Idempotent on event.event_uuid."""
+
+    # ─── Appointments by free time ───────────────────────────────────────────
+    # Not abstract: most vendors have no route we have seen. Check the two
+    # capability flags to choose between this API and another route. None of the
+    # three methods raises for an HMS answer or a transport failure.
+
+    @property
+    def supports_free_times(self) -> bool:
+        return False
+
+    @property
+    def supports_booking(self) -> bool:
+        return False
+
+    async def read_free_times(
+        self, doctor_ref: str, day: date, *, department_ref: str | None = None
+    ) -> FreeTimes:
+        """Read one doctor's times for one day. Unsupported adapters: ``not_offered``."""
+        return FreeTimes(
+            source="api",
+            read_at=datetime.now(UTC),
+            state="not_offered",
+            day=day,
+            doctor_ref=doctor_ref,
+            department_ref=department_ref,
+        )
+
+    async def book_appointment(self, request: AppointmentRequest) -> BookResult:
+        """Send at most ONE write. Never retries; never creates a patient.
+
+        A caller that cancels this call (its own timeout) must treat it as
+        ``unclear``: the request may already have left.
+        """
+        if isinstance(request.subject, NamePhone):
+            return BookResult(outcome="needs_patient")
+        return BookResult(outcome="not_started", detail="not_supported")
+
+    async def find_appointment(self, request: AppointmentRequest) -> LookupResult:
+        """Read-only: does the HMS hold this booking?"""
+        return LookupResult(state="cant_tell", detail="not_supported")
 
     # ─── Health ──────────────────────────────────────────────────────────────
 

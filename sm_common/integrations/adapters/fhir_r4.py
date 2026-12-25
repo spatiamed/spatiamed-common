@@ -8,13 +8,25 @@ from __future__ import annotations
 
 import logging
 import time
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, time as clock, timedelta
 from uuid import UUID
+from zoneinfo import ZoneInfo
 
 import httpx
 
 from sm_common.identity.dob import Dob, DobError, age_on, make_dob
-from sm_common.integrations.auth import build_auth_headers
+from sm_common.integrations.appointment_types import (
+    AppointmentRequest,
+    BookResult,
+    DayState,
+    FreeTime,
+    FreeTimes,
+    ExistingPatient,
+    LookupResult,
+    NamePhone,
+    safe_field_names,
+)
+from sm_common.integrations.auth import build_auth_headers, invalidate_token
 from sm_common.integrations.canonical_types import (
     AdapterHealth,
     AppointmentWrite,
@@ -50,6 +62,53 @@ BOOKING_IDENTIFIER_SYSTEM = "https://spatiamed.com/booking"
 # already made. Changing this string orphans every earlier create.
 PATIENT_IDENTIFIER_SYSTEM = "https://spatiamed.com/patient"
 _FHIR_GENDER = {"M": "male", "F": "female", "O": "other"}
+
+# Slot.status -> free. entered-in-error is dropped; anything else is unknown.
+_SLOT_FREE = {"free": True, "busy": False, "busy-unavailable": False, "busy-tentative": False}
+_DEAD_APPOINTMENT = frozenset({"cancelled", "noshow", "entered-in-error"})
+_UNCONFIRMED_APPOINTMENT = frozenset({"proposed", "pending", "waitlist"})
+_MAX_PAGES = 30
+
+
+class _ReadFailed(Exception):  # noqa: N818
+    def __init__(self, state: DayState, detail: str, status: int | None = None) -> None:
+        super().__init__(detail)
+        self.state: DayState = state
+        self.detail = detail
+        self.status = status
+
+
+def _refers_to(reference: object, resource_type: str, rid: str) -> bool:
+    """A relative or absolute FHIR reference naming exactly this resource."""
+    if not isinstance(reference, str):
+        return False
+    path = reference.split("/_history/")[0]
+    target = f"{resource_type}/{rid}"
+    return path == target or path.endswith("/" + target)
+
+
+def _actor_refs(resource: dict) -> list[str]:  # type: ignore[type-arg]
+    """References from Schedule.actor or Appointment.participant[].actor."""
+    actors = resource.get("actor") or [
+        p.get("actor") for p in resource.get("participant") or [] if isinstance(p, dict)
+    ]
+    return [str(a.get("reference") or "") for a in actors if isinstance(a, dict)]
+
+
+def _issues(body: object) -> list[dict]:  # type: ignore[type-arg]
+    if not isinstance(body, dict):
+        return []
+    return [i for i in body.get("issue") or [] if isinstance(i, dict)]
+
+
+def _aware(value: object) -> datetime | None:
+    if not isinstance(value, str) or "T" not in value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.utcoffset() is not None else None
 
 
 def _e164_india(phone: str) -> str:
@@ -169,7 +228,11 @@ class FhirR4Adapter(HmsAdapter):
         auth_scheme: str,
         auth_cfg: dict,  # type: ignore[type-arg]
         hash_salt: str = "",
+        timezone: str | None = None,
     ) -> None:
+        # The hospital's IANA zone. Free times need it: "one day" means nothing
+        # without it, so without it they are not offered.
+        self._zone = ZoneInfo(timezone) if timezone else None
         self._base = base_url.rstrip("/")
         self._scheme = auth_scheme
         self._cfg = auth_cfg
@@ -1050,3 +1113,356 @@ class FhirR4Adapter(HmsAdapter):
         return self._create_result(
             body, created=resp.status_code == 201, location=resp.headers.get("Location")
         )
+
+    # ─── Appointments by free time ────────────────────────────────────────
+
+    @property
+    def supports_free_times(self) -> bool:
+        return self._zone is not None
+
+    @property
+    def supports_booking(self) -> bool:
+        return True
+
+    async def _read_all(
+        self, resource_type: str, params: dict[str, str], headers: dict[str, str]
+    ) -> list[dict]:  # type: ignore[type-arg]
+        """Every page of a search, or _ReadFailed. Never a partial list."""
+        url: str | None = f"{self._base}/{resource_type}"
+        query: dict[str, str] | None = params
+        out: list[dict] = []  # type: ignore[type-arg]
+        for _ in range(_MAX_PAGES):
+            try:
+                resp = await self._client.get(str(url), params=query, headers=headers)
+            except (httpx.HTTPError, httpx.InvalidURL) as exc:
+                raise _ReadFailed("failed", f"transport_{type(exc).__name__}") from None
+            if resp.status_code in (401, 403):
+                invalidate_token(self._cfg)
+                raise _ReadFailed("signed_out", f"http_{resp.status_code}", resp.status_code)
+            if resp.status_code != 200:
+                raise _ReadFailed("failed", f"http_{resp.status_code}", resp.status_code)
+            try:
+                bundle = resp.json()
+                if bundle.get("resourceType") != "Bundle":
+                    raise _ReadFailed("failed", "not_a_bundle")
+                out += [
+                    e["resource"]
+                    for e in bundle.get("entry") or []
+                    if e.get("resource", {}).get("resourceType") == resource_type
+                ]
+                url = self._next_url(bundle)
+            except (ValueError, KeyError, TypeError, AttributeError):
+                raise _ReadFailed("failed", "unreadable_body") from None
+            query = None  # the next link carries its own query
+            if not url:
+                return out
+        raise _ReadFailed("failed", "too_many_pages")
+
+    async def _read_headers(self) -> dict[str, str]:
+        try:
+            return await self._token_headers("appointments")
+        except AuthError:
+            raise _ReadFailed("signed_out", "token_refused") from None
+        except Exception:  # a bad key or config must not escape before a write
+            raise _ReadFailed("failed", "token_unavailable") from None
+
+    async def read_free_times(
+        self, doctor_ref: str, day: date, *, department_ref: str | None = None
+    ) -> FreeTimes:
+        """Schedule (of this practitioner) then Slot.
+
+        ``not_offered``: no zone configured, or the server has no live Schedule
+        for this practitioner (and department). FHIR has no "closed": a closed
+        day reads as ``ok`` with no free time.
+        """
+
+        def result(state: DayState, times: tuple[FreeTime, ...] = ()) -> FreeTimes:
+            return FreeTimes(
+                source="api",
+                read_at=datetime.now(UTC),
+                state=state,
+                day=day,
+                doctor_ref=doctor_ref,
+                department_ref=department_ref,
+                times=times,
+            )
+
+        if self._zone is None or not doctor_ref:
+            return result("not_offered")
+        try:
+            headers = await self._read_headers()
+            schedules = await self._read_all(
+                "Schedule", {"actor": f"Practitioner/{doctor_ref}"}, headers
+            )
+            ids = [
+                str(s["id"])
+                for s in schedules
+                if s.get("id") and self._schedule_is_for(s, doctor_ref, department_ref)
+            ]
+            if not ids:
+                return result("not_offered")
+            first = datetime.combine(day, clock(0), tzinfo=self._zone)
+            following = datetime.combine(day + timedelta(days=1), clock(0), tzinfo=self._zone)
+            slots = await self._read_all(
+                "Slot",
+                {
+                    "schedule": ",".join(f"Schedule/{i}" for i in ids),
+                    "start": [f"ge{first.isoformat()}", f"lt{following.isoformat()}"],  # type: ignore[dict-item]
+                },
+                headers,
+            )
+            times = self._slot_times(slots, ids, day)
+        except _ReadFailed as exc:
+            return result(exc.state)
+        except (ValueError, TypeError, AttributeError, KeyError):
+            return result("failed")
+        return result("ok", times)
+
+    def _schedule_is_for(
+        self, schedule: dict, doctor_ref: str, department_ref: str | None
+    ) -> bool:  # type: ignore[type-arg]
+        # Checked here too: a server that ignores `actor` returns every doctor's.
+        refs = _actor_refs(schedule)
+        if schedule.get("active") is False:
+            return False
+        if not any(_refers_to(r, "Practitioner", doctor_ref) for r in refs):
+            return False
+        places = [r for r in refs if "Location/" in r or "HealthcareService/" in r]
+        if not department_ref or not places:
+            return True
+        return any(
+            _refers_to(r, kind, department_ref)
+            for r in places
+            for kind in ("Location", "HealthcareService")
+        )
+
+    def _slot_times(
+        self, slots: list[dict], schedule_ids: list[str], day: date
+    ) -> tuple[FreeTime, ...]:  # type: ignore[type-arg]
+        assert self._zone is not None
+        times: list[FreeTime] = []
+        for slot in slots:
+            status = slot.get("status")
+            ref = (slot.get("schedule") or {}).get("reference")
+            if status == "entered-in-error" or not any(
+                _refers_to(ref, "Schedule", i) for i in schedule_ids
+            ):
+                continue
+            start, end = _aware(slot.get("start")), _aware(slot.get("end"))
+            if start is None:
+                # Without an instant we cannot tell which day it belongs to.
+                continue
+            local = start.astimezone(self._zone)
+            if local.date() != day:
+                continue
+            times.append(
+                FreeTime(
+                    label=local.strftime("%H:%M"),
+                    start=local,
+                    end=end.astimezone(self._zone) if end else None,
+                    free=_SLOT_FREE.get(status),
+                    ref=str(slot["id"]) if slot.get("id") else None,
+                )
+            )
+        return tuple(sorted(times, key=lambda t: (t.start is None, t.start)))
+
+    async def book_appointment(self, request: AppointmentRequest) -> BookResult:
+        """One Appointment create for an existing patient.
+
+        Name + phone is ``needs_patient``: FHIR lets a participant be a bare name,
+        but no server we have seen says it books one without a patient record.
+        """
+        if isinstance(request.subject, NamePhone):
+            return BookResult(outcome="needs_patient")
+        missing = tuple(n for n in ("start", "end") if getattr(request, n) is None)
+        if missing:
+            return BookResult(outcome="needs_more", missing_fields=missing, detail="not_sent")
+        assert request.start is not None and request.end is not None
+        if self._zone and request.start.astimezone(self._zone).date() != request.day:
+            return BookResult(outcome="not_started", detail="day_mismatch")
+
+        # ── Before the write: any failure here means nothing was sent ────
+        try:
+            headers = await self._read_headers()
+        except _ReadFailed as exc:
+            outcome = "signed_out" if exc.state == "signed_out" else "not_started"
+            return BookResult(outcome=outcome, detail=exc.detail)  # type: ignore[arg-type]
+        token = f"{BOOKING_IDENTIFIER_SYSTEM}|{request.reference}"
+        try:
+            earlier = await self._ours(request.reference, headers)
+        except _ReadFailed as exc:
+            if exc.state == "signed_out":
+                return BookResult(outcome="signed_out", detail=exc.detail)
+            if exc.status is None or not 400 <= exc.status < 500:
+                return BookResult(outcome="not_started", detail=exc.detail)
+            earlier = []  # the server refuses identifier search; If-None-Exist is the guard
+        except (ValueError, TypeError, AttributeError):
+            return BookResult(outcome="not_started", detail="unreadable_body")
+        if len(earlier) == 1:
+            return self._booked(earlier[0], created=False)
+        if earlier:
+            return BookResult(outcome="unclear", detail="several_carry_reference", created=False)
+
+        resource = self._appointment_resource(
+            AppointmentWrite(
+                booking_id=request.reference,
+                patient_ref=request.subject.patient_ref,
+                practitioner_ref=request.doctor_ref,
+                start=request.start,
+                end=request.end,
+                reason=request.reason,
+            )
+        )
+        if request.time_ref:
+            resource["slot"] = [{"reference": f"Slot/{request.time_ref}"}]
+
+        # ── The one write ─────────────────────────────────────────────────
+        try:
+            resp = await self._client.post(
+                f"{self._base}/Appointment",
+                json=resource,
+                headers={**headers, "If-None-Exist": f"identifier={token}"},
+            )
+        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout,
+                httpx.UnsupportedProtocol, httpx.InvalidURL) as exc:
+            return BookResult(outcome="not_started", detail=type(exc).__name__)
+        except Exception as exc:  # anything else may have happened after it left
+            return BookResult(outcome="unclear", detail=type(exc).__name__)
+        try:
+            return await self._book_answer(resp, request.reference, headers)
+        except Exception as exc:  # the request was sent: never anything but unclear
+            return BookResult(outcome="unclear", detail=type(exc).__name__)
+
+    async def _book_answer(
+        self, resp: httpx.Response, reference: UUID, headers: dict[str, str]
+    ) -> BookResult:
+        status = resp.status_code
+        detail = f"http_{status}"
+        try:
+            body = resp.json()
+        except ValueError:
+            body = None
+        issues = _issues(body)
+        codes = {i.get("code") for i in issues}
+        if status in (401, 403):
+            invalidate_token(self._cfg)  # for the next call; this one is not re-sent
+            return BookResult(outcome="signed_out", detail=detail)
+        if status == 409 or (status < 500 and "conflict" in codes):
+            return BookResult(outcome="taken", detail=detail)
+        if status in (404, 405, 429):
+            return BookResult(outcome="not_started", detail=detail)
+        if status in (400, 422):
+            wanted = safe_field_names(
+                name
+                for i in issues
+                if i.get("code") == "required"
+                for name in [*(i.get("expression") or []), *(i.get("location") or [])]
+            )
+            return BookResult(outcome="needs_more", missing_fields=wanted, detail=detail)
+        if status not in (200, 201):
+            return BookResult(outcome="unclear", detail=detail)
+        if isinstance(body, dict) and body.get("resourceType") == "Appointment" and body.get("id"):
+            return self._booked(body, created=status == 201)
+        if not resp.content:
+            location = resp.headers.get("Location", "").split("/_history/")[0]
+            if status == 201 and "Appointment/" in location:
+                return BookResult(
+                    outcome="booked", hms_booking_id=location.rsplit("/", 1)[-1], detail=detail
+                )
+            ours = await self._ours(reference, headers)
+            if len(ours) == 1:
+                return self._booked(ours[0], created=status == 201)
+        return BookResult(outcome="unclear", detail=f"{detail}_no_reference")
+
+    def _booked(self, resource: dict, *, created: bool) -> BookResult:  # type: ignore[type-arg]
+        status = resource.get("status")
+        if status in _DEAD_APPOINTMENT or status in _UNCONFIRMED_APPOINTMENT:
+            return BookResult(outcome="unclear", detail="appointment_not_confirmed", created=created)
+        start = _aware(resource.get("start"))
+        return BookResult(
+            outcome="booked",
+            hms_booking_id=str(resource["id"]),
+            hms_start=start,
+            created=created,
+        )
+
+    async def _ours(self, reference: UUID, headers: dict[str, str]) -> list[dict]:  # type: ignore[type-arg]
+        """Live appointments carrying our reference (checked here, not trusted)."""
+        found = await self._read_all(
+            "Appointment", {"identifier": f"{BOOKING_IDENTIFIER_SYSTEM}|{reference}"}, headers
+        )
+        return [
+            r
+            for r in found
+            if r.get("id")
+            and r.get("status") not in _DEAD_APPOINTMENT
+            and any(
+                i.get("system") == BOOKING_IDENTIFIER_SYSTEM and i.get("value") == str(reference)
+                for i in r.get("identifier") or []
+            )
+        ]
+
+    async def find_appointment(self, request: AppointmentRequest) -> LookupResult:
+        """By our reference, else (existing patient) by patient + day + doctor + time."""
+
+        def found(resource: dict) -> LookupResult:  # type: ignore[type-arg]
+            if resource.get("status") in _UNCONFIRMED_APPOINTMENT:
+                return LookupResult(state="cant_tell", detail="appointment_not_confirmed")
+            return LookupResult(
+                state="found",
+                hms_booking_id=str(resource["id"]),
+                hms_start=_aware(resource.get("start")),
+            )
+
+        try:
+            headers = await self._read_headers()
+            try:
+                ours = await self._ours(request.reference, headers)
+            except _ReadFailed as exc:
+                if exc.status is None or not 400 <= exc.status < 500 or exc.state == "signed_out":
+                    raise
+                ours = []
+            if len(ours) == 1:
+                return found(ours[0])
+            if ours:
+                return LookupResult(state="cant_tell", detail="several_carry_reference")
+            if not isinstance(request.subject, ExistingPatient) or request.start is None:
+                return LookupResult(state="cant_tell", detail="nothing_to_match")
+            patient_ref = request.subject.patient_ref
+            # A day either side: the server cuts days in its own zone.
+            rows = await self._read_all(
+                "Appointment",
+                {
+                    "patient": f"Patient/{patient_ref}",
+                    "date": [  # type: ignore[dict-item]
+                        f"ge{(request.day - timedelta(days=1)).isoformat()}",
+                        f"le{(request.day + timedelta(days=1)).isoformat()}",
+                    ],
+                },
+                headers,
+            )
+            same: list[dict] = []  # type: ignore[type-arg]
+            for r in rows:
+                actors = _actor_refs(r)
+                if r.get("status") in _DEAD_APPOINTMENT or not any(
+                    _refers_to(a, "Patient", patient_ref) for a in actors
+                ):
+                    continue
+                start = _aware(r.get("start"))
+                if start is not None and start != request.start:
+                    continue
+                doctors = [a for a in actors if "Practitioner/" in a]
+                if start is None or not doctors or not r.get("id"):
+                    # It could be ours; we cannot say it is not.
+                    return LookupResult(state="cant_tell", detail="incomplete_appointment")
+                if any(_refers_to(a, "Practitioner", request.doctor_ref) for a in doctors):
+                    same.append(r)
+        except _ReadFailed as exc:
+            return LookupResult(state="cant_tell", detail=exc.detail)
+        except (ValueError, TypeError, AttributeError, KeyError):
+            return LookupResult(state="cant_tell", detail="unreadable_body")
+        if len(same) == 1:
+            return found(same[0])
+        if same:
+            return LookupResult(state="cant_tell", detail="several_match")
+        return LookupResult(state="not_found")
