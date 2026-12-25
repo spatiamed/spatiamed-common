@@ -516,9 +516,15 @@ class GenericRestAdapter(HmsAdapter):
 
         fields: dict[str, str] = cfg.get("fields", {})
         start, end = request.start, request.end
-        if self._zone is not None:
-            start = start.astimezone(self._zone) if start else None
-            end = end.astimezone(self._zone) if end else None
+        if start is not None:
+            # Without the hospital's zone we would write another zone's clock time.
+            if self._zone is None:
+                return BookResult(outcome="not_started", detail="mapping_has_no_timezone")
+            start = start.astimezone(self._zone)
+            if start.date() != request.day:
+                return BookResult(outcome="not_started", detail="day_mismatch")
+        if end is not None and self._zone is not None:
+            end = end.astimezone(self._zone)
         fmt = cfg.get("start_format")
 
         def clock_text(at: datetime | None) -> str | None:

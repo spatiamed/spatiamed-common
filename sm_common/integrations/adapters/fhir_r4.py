@@ -1278,6 +1278,8 @@ class FhirR4Adapter(HmsAdapter):
         if missing:
             return BookResult(outcome="needs_more", missing_fields=missing, detail="not_sent")
         assert request.start is not None and request.end is not None
+        if self._zone and request.start.astimezone(self._zone).date() != request.day:
+            return BookResult(outcome="not_started", detail="day_mismatch")
 
         # ── Before the write: any failure here means nothing was sent ────
         try:

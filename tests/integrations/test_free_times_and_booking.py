@@ -87,7 +87,9 @@ class Server:
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.httpd.daemon_threads = True
         self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}"
-        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        threading.Thread(
+            target=self.httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+        ).start()
 
     def writes(self) -> list[dict]:
         return [r for r in self.requests if r["method"] != "GET"]
@@ -177,8 +179,10 @@ def _fhir(url: str, **over) -> FhirR4Adapter:
     return FhirR4Adapter(**args)
 
 
-def _quick(adapter):
-    adapter._client = httpx.AsyncClient(timeout=0.4)
+def _quick(adapter, answer: object = "stall"):
+    """A short timeout, only where the server is meant not to answer."""
+    if answer in ("stall", "drop"):
+        adapter._client = httpx.AsyncClient(timeout=0.4)
     return adapter
 
 
@@ -427,7 +431,7 @@ async def test_rest_count_only_and_free_only_lists(server):
 )
 async def test_rest_read_states(server, answer, state):
     server.handler = lambda req: answer
-    got = await _quick(_rest(server.url)).read_free_times("D1", DAY)
+    got = await _quick(_rest(server.url), answer).read_free_times("D1", DAY)
     assert (got.state, got.times) == (state, ())
 
 
@@ -505,7 +509,7 @@ async def test_rest_token_booking_and_no_time_mapping(server):
 )
 async def test_rest_every_outcome_with_exactly_one_write(server, answer, outcome):
     server.handler = lambda req: answer
-    got = await _quick(_rest(server.url)).book_appointment(_new())
+    got = await _quick(_rest(server.url), answer).book_appointment(_new())
     assert got.outcome == outcome
     assert len(server.requests) == 1
     if outcome == "needs_more" and answer[1]:
@@ -532,6 +536,24 @@ async def test_rest_timeout_before_sending_is_not_started(server):
     await busy
     assert (got.outcome, got.detail) == ("not_started", "PoolTimeout")
     assert not server.writes()
+
+
+async def test_rest_writes_the_hospitals_clock_and_day(server):
+    server.handler = lambda req: (201, {"data": {"id": 1}})
+    nine_utc = datetime(2026, 12, 28, 9, 0, tzinfo=ZoneInfo("UTC"))
+    got = await _rest(server.url).book_appointment(_new(start=nine_utc, end=None))
+    assert got.outcome == "booked"
+    body = server.requests[0]["body"]
+    assert (body["time"], body["date"]) == ("02:30 PM", "2026-12-28")
+
+
+async def test_rest_and_fhir_refuse_a_wrong_day_or_unknown_zone_unsent(server):
+    zoneless = await _rest(server.url, timezone=None).book_appointment(_new())
+    assert (zoneless.outcome, zoneless.detail) == ("not_started", "mapping_has_no_timezone")
+    for adapter in (_rest(server.url), _fhir(server.url)):
+        got = await adapter.book_appointment(_request(day=DAY + timedelta(days=1)))
+        assert (got.outcome, got.detail) == ("not_started", "day_mismatch")
+    assert server.requests == []
 
 
 # ─── Generic REST: look-up ───────────────────────────────────────────────
@@ -581,7 +603,7 @@ async def test_rest_lookup_by_doctor_time_and_person(server, rows, state):
 @pytest.mark.parametrize("answer", [(500, {}), (401, {}), (200, {"nope": 1}), "stall"])
 async def test_rest_lookup_that_fails_cannot_tell(server, answer):
     server.handler = lambda req: answer
-    got = await _quick(_rest(server.url)).find_appointment(_new())
+    got = await _quick(_rest(server.url), answer).find_appointment(_new())
     assert got.state == "cant_tell"
 
 
@@ -669,7 +691,7 @@ async def test_fhir_read_states(server, slot_answer, state):
     server.handler = lambda req: (
         (200, _bundle(_schedule())) if req["path"] == "/Schedule" else slot_answer
     )
-    got = await _quick(_fhir(server.url)).read_free_times("D1", DAY)
+    got = await _quick(_fhir(server.url), slot_answer).read_free_times("D1", DAY)
     assert (got.state, got.times) == (state, ())
 
 
@@ -716,7 +738,7 @@ def _fhir_answers(post_answer):
 )
 async def test_fhir_every_outcome_with_exactly_one_write(server, answer, outcome):
     server.handler = _fhir_answers(answer)
-    got = await _quick(_fhir(server.url)).book_appointment(_request())
+    got = await _quick(_fhir(server.url), answer).book_appointment(_request())
     assert got.outcome == outcome
     assert len(server.writes()) == 1
     if outcome == "booked":
@@ -756,7 +778,7 @@ async def test_fhir_name_phone_and_missing_end_send_nothing(server):
 )
 async def test_fhir_failure_before_the_write(server, get_answer, outcome):
     server.handler = lambda req: get_answer
-    got = await _quick(_fhir(server.url)).book_appointment(_request())
+    got = await _quick(_fhir(server.url), get_answer).book_appointment(_request())
     assert got.outcome == outcome
     assert not server.writes()
 
